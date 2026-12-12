@@ -2637,6 +2637,7 @@ void PNS_KICAD_IFACE::RemoveItem( PNS::ITEM* aItem )
         if( EDA_GROUP* group = parent->GetParentGroup() )
             m_itemGroups[parent] = group;
 
+        m_removedItems.insert( parent );
         m_commit->Remove( parent );
     }
 }
@@ -2881,18 +2882,23 @@ BOARD_CONNECTED_ITEM* PNS_KICAD_IFACE::createBoardItem( PNS::ITEM* aItem )
         if( aItem->IsLocked() )
             newBoardItem->SetLocked( true );
 
-        if( BOARD_ITEM* src = aItem->GetSourceItem() )
-        {
-            if( !m_itemGroups.contains( src ) )
-            {
-                if( EDA_GROUP* group = src->GetParentGroup() )
-                    m_itemGroups[src] = group;
-            }
+        BOARD_ITEM* src = aItem->GetSourceItem();
 
-            if( m_itemGroups.contains( src ) )
-                m_replacementMap[src].push_back( newBoardItem );
+        // A new route may borrow its start track as source for solder mask only, which does not
+        // make it a piece of that track
+        const bool isReplacement = src && ( aItem->Parent() || m_removedItems.contains( src ) );
+
+        if( isReplacement && !m_itemGroups.contains( src ) )
+        {
+            if( EDA_GROUP* group = src->GetParentGroup() )
+                m_itemGroups[src] = group;
         }
-        else
+
+        if( isReplacement && m_itemGroups.contains( src ) )
+        {
+            m_replacementMap[src].push_back( newBoardItem );
+        }
+        else if( !isReplacement )
         {
             // This is a new item, which goes in the entered group (if any)
             m_replacementMap[ENTERED_GROUP_MAGIC_NUMBER].push_back( newBoardItem );
@@ -2960,6 +2966,7 @@ void PNS_KICAD_IFACE::Commit()
     }
 
     m_itemGroups.clear();
+    m_removedItems.clear();
     m_replacementMap.clear();
 
     m_commit->Push( _( "Routing" ), m_commitFlags | SKIP_ENTERED_GROUP );
@@ -3072,6 +3079,37 @@ int PNS_KICAD_IFACE_BASE::GetPNSLayerFromBoardLayer( PCB_LAYER_ID aLayer ) const
         return m_board->GetCopperLayerCount() - 1;
 
     return ( aLayer / 2 ) - 1;
+}
+
+
+void PNS_KICAD_IFACE_BASE::RemoveBoardConnected( const std::vector<const PNS::ITEM*>& aJoined,
+                                                 std::set<PNS::ITEM*>& aItems ) const
+{
+    if( !m_board )
+        return;
+
+    std::shared_ptr<CONNECTIVITY_DATA> connectivity = m_board->GetConnectivity();
+    std::set<const BOARD_ITEM*>        boardJoined;
+
+    for( const PNS::ITEM* item : aJoined )
+    {
+        BOARD_ITEM* parent = item->Parent();
+
+        if( !parent || !parent->IsConnected() || !boardJoined.insert( parent ).second )
+            continue;
+
+        for( BOARD_CONNECTED_ITEM* connected :
+             connectivity->GetConnectedItems( static_cast<BOARD_CONNECTED_ITEM*>( parent ) ) )
+        {
+            boardJoined.insert( connected );
+        }
+    }
+
+    std::erase_if( aItems,
+                   [&]( PNS::ITEM* aItem )
+                   {
+                       return aItem->Parent() && boardJoined.count( aItem->Parent() );
+                   } );
 }
 
 

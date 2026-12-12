@@ -1087,6 +1087,39 @@ BOOST_AUTO_TEST_CASE( ProjectParametersPreserveExisting )
 
 
 /**
+ * Regression test for https://gitlab.com/kicad/code/kicad/-/issues/25058
+ *
+ * Altium can only invert (knock out) TrueType strings, so the parser discards the inverted flag on
+ * every other font type.  That guard was reversed, and so threw the flag away for exactly the
+ * TrueType strings it exists to keep.  The HiFive board carries three inverted "GND" TrueType
+ * strings on the top overlay.
+ */
+BOOST_AUTO_TEST_CASE( InvertedTrueTypeTextImportsAsKnockout )
+{
+    std::string dataPath = KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/HiFive/HiFive1.B01.PcbDoc";
+
+    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
+    m_altiumPlugin.LoadBoard( dataPath, board.get(), nullptr );
+
+    std::vector<PCB_TEXT*> knockouts;
+
+    for( FOOTPRINT* footprint : board->Footprints() )
+    {
+        for( BOARD_ITEM* item : footprint->GraphicalItems() )
+        {
+            if( item->Type() == PCB_TEXT_T && item->IsKnockout() )
+                knockouts.push_back( static_cast<PCB_TEXT*>( item ) );
+        }
+    }
+
+    BOOST_REQUIRE_EQUAL( knockouts.size(), 3 );
+
+    for( PCB_TEXT* text : knockouts )
+        BOOST_CHECK_EQUAL( text->GetText(), wxString( wxT( "GND" ) ) );
+}
+
+
+/**
  * Regression test for https://gitlab.com/kicad/code/kicad/-/issues/24504
  *
  * The Fastino board places several labels as a coincident pair of free strings, one on a copper
@@ -1551,7 +1584,8 @@ BOOST_AUTO_TEST_CASE( ComponentCopperRegionNets )
         {
             PCB_LAYER_ID copperLayer = pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu;
 
-            if( pad->GetShape( copperLayer ) != PAD_SHAPE::CUSTOM || !pad->GetNumber().IsEmpty() )
+            // Region pads sit on a 1 IU anchor, and one that touches its pad takes that number
+            if( pad->GetShape( copperLayer ) != PAD_SHAPE::CUSTOM || pad->GetSize( copperLayer ).x > 1 )
                 continue;
 
             regionCount++;
@@ -1566,6 +1600,35 @@ BOOST_AUTO_TEST_CASE( ComponentCopperRegionNets )
 
     BOOST_REQUIRE_GT( regionCount, 0 );
     BOOST_CHECK_GT( connectedCount, 0 );
+}
+
+
+// Netted component copper must join the pad it touches, or it is left behind when the part moves
+BOOST_AUTO_TEST_CASE( ComponentCopperJoinsItsPad )
+{
+    std::string dataPath =
+            KI_TEST::GetPcbnewTestDataDir() + "plugins/altium/issue24456/Fastino_Ground_Isolator.PcbDoc";
+
+    std::unique_ptr<BOARD> board = std::make_unique<BOARD>();
+    m_altiumPlugin.LoadBoard( dataPath, board.get(), nullptr );
+
+    int joined = 0;
+
+    for( FOOTPRINT* footprint : board->Footprints() )
+    {
+        for( PAD* pad : footprint->Pads() )
+        {
+            PCB_LAYER_ID copperLayer = pad->IsOnLayer( F_Cu ) ? F_Cu : B_Cu;
+
+            if( pad->GetShape( copperLayer ) == PAD_SHAPE::CUSTOM && pad->GetSize( copperLayer ).x <= 1
+                && pad->GetNetCode() > 0 && !pad->GetNumber().IsEmpty() )
+            {
+                joined++;
+            }
+        }
+    }
+
+    BOOST_CHECK_GT( joined, 0 );
 }
 
 

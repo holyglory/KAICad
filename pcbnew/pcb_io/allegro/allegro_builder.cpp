@@ -32,6 +32,7 @@
 
 #include <convert/allegro_pcb_structs.h>
 
+#include <wx/filename.h>
 #include <wx/log.h>
 
 #include <core/profile.h>
@@ -321,12 +322,35 @@ static const std::unordered_map<LAYER_INFO, wxString> s_OptionalFixedMappings = 
 
 
 /**
- * Build a unique display name for a LAYER_INFO entry from the static maps above,
- * suitable for presentation in the layer mapping dialog.
+ * Replace the characters a layer name may not contain, so the result can be used as one.
  *
- * Refer to https://www.artwork.com/all2dxf/alleggeo.htm for layer orders.
+ * Layer names end up in plot file names, so the file system's rules apply.
  */
-static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
+static wxString sanitizeLayerName( const wxString& aName )
+{
+    if( aName.IsEmpty() )
+        return wxEmptyString;
+
+    wxString badChars = wxFileName::GetForbiddenChars( wxPATH_DOS );
+    badChars.Append( '%' );
+
+    wxString sanitized = aName;
+    size_t   pos = 0;
+
+    while( ( pos = sanitized.find_first_of( badChars, pos ) ) != wxString::npos )
+    {
+        sanitized[pos] = '_';
+        ++pos;
+    }
+
+    if( sanitized == wxT( "signal" ) )
+        sanitized = wxT( "signal_layer" );
+
+    return sanitized;
+}
+
+
+static wxString layerClassDisplayName( uint8_t aClass )
 {
     // clang-format off
     static const std::unordered_map<uint8_t, wxString> s_ClassNames = {
@@ -351,7 +375,26 @@ static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
         { LAYER_INFO::CLASS::BOUNDARY,              wxS( "Boundary" ) },
         { LAYER_INFO::CLASS::CONSTRAINTS_REGION,    wxS( "Constraints Region" ) },
     };
+    // clang-format on
 
+    const auto classIt = s_ClassNames.find( aClass );
+
+    if( classIt != s_ClassNames.end() )
+        return classIt->second;
+
+    return wxString::Format( wxS( "Class_%02X" ), aClass );
+}
+
+
+/**
+ * Build a unique display name for a LAYER_INFO entry from the static maps above,
+ * suitable for presentation in the layer mapping dialog.
+ *
+ * Refer to https://www.artwork.com/all2dxf/alleggeo.htm for layer orders.
+ */
+static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
+{
+    // clang-format off
     static const std::unordered_map<uint8_t, wxString> s_BoardGeomSubclassNames = {
         { LAYER_INFO::SUBCLASS::BGEOM_OUTLINE,              wxS( "Outline" ) },
         { LAYER_INFO::SUBCLASS::BGEOM_CONSTRAINT_AREA,      wxS( "Constraint Area" ) },
@@ -476,13 +519,7 @@ static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
     };
     // clang-format on
 
-    wxString   className;
-    const auto classIt = s_ClassNames.find( aLayerInfo.m_Class );
-
-    if( classIt != s_ClassNames.end() )
-        className = classIt->second;
-    else
-        className = wxString::Format( wxS( "Class_%02X" ), aLayerInfo.m_Class );
+    const wxString className = layerClassDisplayName( aLayerInfo.m_Class );
 
     wxString subclassName;
 
@@ -509,7 +546,7 @@ static wxString layerInfoDisplayName( const LAYER_INFO& aLayerInfo )
         subclassName = wxString::Format( wxS( "Subclass_%02X" ), aLayerInfo.m_Subclass );
     }
 
-    return className + wxS( "/" ) + subclassName;
+    return className + wxS( "." ) + subclassName;
 }
 
 
@@ -605,10 +642,12 @@ class ALLEGRO::LAYER_MAPPER
     };
 
 public:
-    LAYER_MAPPER( const BRD_DB& aRawBoard, BOARD& aBoard, const LAYER_MAPPING_HANDLER& aLayerMappingHandler ) :
+    LAYER_MAPPER( const BRD_DB& aRawBoard, BOARD& aBoard, const LAYER_MAPPING_HANDLER& aLayerMappingHandler,
+                  REPORTER& aReporter ) :
             m_layerMappingHandler( aLayerMappingHandler ),
             m_brdDb( aRawBoard ),
-            m_board( aBoard )
+            m_board( aBoard ),
+            m_reporter( aReporter )
     {}
 
     void ProcessLayerList( uint8_t aClass, const BLK_0x2A_LAYER_LIST& aList )
@@ -660,6 +699,9 @@ public:
         if( customLayerIt == m_ClassCustomLayerLists.end() || !customLayerIt->second )
         {
             wxLogTrace( traceAllegroBuilder, "No ETCH layer class found; cannot finalize layers" );
+
+            // Nothing will be mapped, so a layer added from here on can be named right away.
+            m_layersFinalized = true;
             return;
         }
 
@@ -668,24 +710,83 @@ public:
 
         m_board.GetDesignSettings().SetCopperLayerCount( numCuLayers );
 
+        // Reserve built-in KiCad layer names, copper names, and static mapping names so
+        // non-ETCH custom layers (e.g. DRAWING_FORMAT.TOP or DRAWING_FORMAT.BOTTOM
+        // artwork callout layers) do not collide in the name-keyed mapping table or
+        // produce duplicate layer names on the board.
+        m_reservedLayerNames.clear();
+        m_namedUserLayers.clear();
+
+        for( PCB_LAYER_ID id : LSET::AllNonCuMask().Seq() )
+        {
+            if( !IsUserLayer( id ) )
+            {
+                m_reservedLayerNames.insert( m_board.GetStandardLayerName( id ) );
+            }
+            else if( m_board.IsLayerEnabled( id ) && hasOwnName( id ) )
+            {
+                // A board we are appending to already named this layer. It is not ours to take.
+                m_reservedLayerNames.insert( m_board.GetLayerName( id ) );
+                m_namedUserLayers.insert( id );
+            }
+        }
+
+        for( const auto& [layerInfo, kiLayer] : s_LayerKiMap )
+            m_reservedLayerNames.insert( layerInfoDisplayName( layerInfo ) );
+
+        std::vector<wxString>         etchNames;
         std::vector<INPUT_LAYER_DESC> inputLayers;
+        std::set<wxString>            describedLayers;
+        etchNames.reserve( numCuLayers );
+
+        // The handler answers by name, so a repeated name is a row the user cannot map on its
+        // own. Keep the first descriptor for a name and drop the later ones.
+        auto addInputLayer =
+                [&]( const wxString& aName, PCB_LAYER_ID aAutoMapLayer, const LSET& aPermittedLayers, bool aRequired )
+        {
+            if( !describedLayers.insert( aName ).second )
+                return;
+
+            INPUT_LAYER_DESC desc;
+            desc.Name = aName;
+            desc.AutoMapLayer = aAutoMapLayer;
+            desc.PermittedLayers = aPermittedLayers;
+            desc.Required = aRequired;
+            inputLayers.push_back( desc );
+        };
 
         for( size_t li = 0; li < numCuLayers; ++li )
         {
-            INPUT_LAYER_DESC desc;
-            desc.Name = etchLayers[li].m_Name;
-            desc.AutoMapLayer = getNthCopperLayer( li, numCuLayers );
-            desc.PermittedLayers = LSET::AllCuMask();
-            desc.Required = true;
-            inputLayers.push_back( desc );
+            const PCB_LAYER_ID defaultCu = getNthCopperLayer( li, numCuLayers );
+            wxString           cuName = sanitizeLayerName( etchLayers[li].m_Name );
+
+            if( cuName.IsEmpty() )
+                cuName = m_board.GetStandardLayerName( defaultCu );
+
+            cuName = unusedLayerName( cuName );
+            m_reservedLayerNames.insert( cuName );
+            etchNames.push_back( cuName );
+
+            addInputLayer( cuName, defaultCu, LSET::AllCuMask(), true );
         }
 
-        // Add non-ETCH custom layers so they appear in the layer mapping dialog
-        const std::vector<CUSTOM_LAYER>* etchList = m_ClassCustomLayerLists[LAYER_INFO::CLASS::ETCH];
-        int nextAutoUser = 0;
+        // Add non-ETCH custom layers in deterministic class/subclass order so they
+        // appear consistently in the layer mapping dialog.
+        const std::vector<CUSTOM_LAYER>*           etchList = customLayerIt->second;
+        int                                        nextAutoUser = m_numUserLayersUsed;
+        std::vector<uint8_t>                       sortedClasses;
+        sortedClasses.reserve( m_ClassCustomLayerLists.size() );
 
         for( const auto& [classId, layerList] : m_ClassCustomLayerLists )
+            sortedClasses.push_back( classId );
+
+        std::sort( sortedClasses.begin(), sortedClasses.end() );
+        m_customLayerDialogNames.clear();
+
+        for( uint8_t classId : sortedClasses )
         {
+            const std::vector<CUSTOM_LAYER>* layerList = m_ClassCustomLayerLists.at( classId );
+
             if( classId == LAYER_INFO::CLASS::ETCH || layerList == etchList )
                 continue;
 
@@ -697,61 +798,130 @@ public:
                 if( s_LayerKiMap.count( li ) )
                     continue;
 
-                INPUT_LAYER_DESC desc;
-                desc.Name = layerInfoDisplayName( li );
+                wxString dialogName = sanitizeLayerName( layerList->at( si ).m_Name );
 
-                if( layerList->at( si ).m_Name.length() > 0 )
-                    desc.Name = layerList->at( si ).m_Name;
+                if( dialogName.IsEmpty() )
+                    dialogName = layerInfoDisplayName( li );
+                else if( m_reservedLayerNames.count( dialogName ) )
+                    dialogName = layerClassDisplayName( classId ) + wxS( "." ) + dialogName;
 
-                desc.AutoMapLayer = getNthUserLayer( nextAutoUser++ );
-                desc.PermittedLayers = LSET::AllLayersMask();
-                desc.Required = false;
-                inputLayers.push_back( desc );
+                // Subclasses that share a name share a layer, so this name is not claimed here.
+                dialogName = unusedLayerName( dialogName );
 
-                m_customLayerDialogNames[li] = desc.Name;
+                m_customLayerDialogNames.emplace_back( li, dialogName );
+
+                if( !describedLayers.count( dialogName ) && !m_MappedOptionalLayers.count( dialogName ) )
+                {
+                    if( nextAutoUser >= MAX_USER_DEFINED_LAYERS )
+                        reportUserLayerLimit();
+
+                    addInputLayer( dialogName, getNthUserLayer( nextAutoUser++ ), LSET::AllLayersMask(), false );
+                }
             }
         }
 
         // The layers that maybe lump together multiple Allegro class:subclasses
-        // into a single, named, KiCad layer
+        // into a single, named, KiCad layer. Sorted, so the dialog rows and the names that win
+        // a shared layer do not depend on how the maps happen to be laid out.
+        std::vector<wxString> optionalNames;
+        optionalNames.reserve( m_MappedOptionalLayers.size() );
+
         for( const auto& [layerName, kiLayer] : m_MappedOptionalLayers )
-        {
-            INPUT_LAYER_DESC desc;
-            desc.Name = layerName;
-            desc.AutoMapLayer = kiLayer;
-            desc.PermittedLayers = LSET::AllLayersMask();
-            desc.Required = false;
-            inputLayers.push_back( desc );
-        }
+            optionalNames.push_back( layerName );
+
+        std::sort( optionalNames.begin(), optionalNames.end() );
+
+        for( const wxString& layerName : optionalNames )
+            addInputLayer( layerName, m_MappedOptionalLayers.at( layerName ), LSET::AllLayersMask(), false );
+
+        std::vector<LAYER_INFO> staticLayers;
+        staticLayers.reserve( s_LayerKiMap.size() );
 
         for( const auto& [layerInfo, kiLayer] : s_LayerKiMap )
+            staticLayers.push_back( layerInfo );
+
+        std::sort( staticLayers.begin(), staticLayers.end(),
+                   []( const LAYER_INFO& aLhs, const LAYER_INFO& aRhs )
+                   {
+                       return std::tie( aLhs.m_Class, aLhs.m_Subclass ) < std::tie( aRhs.m_Class, aRhs.m_Subclass );
+                   } );
+
+        for( const LAYER_INFO& layerInfo : staticLayers )
         {
-            INPUT_LAYER_DESC desc;
-            desc.Name = layerInfoDisplayName( layerInfo );
-            desc.AutoMapLayer = kiLayer;
-            desc.PermittedLayers = LSET::AllLayersMask();
-            desc.Required = false;
-            inputLayers.push_back( desc );
+            addInputLayer( layerInfoDisplayName( layerInfo ), s_LayerKiMap.at( layerInfo ), LSET::AllLayersMask(),
+                           false );
         }
 
         std::map<wxString, PCB_LAYER_ID> resolvedMapping = m_layerMappingHandler( inputLayers );
+
+        // A handler is free to leave a copper layer out, so each one keeps its default in that
+        // case. Resolve them once, both the enabled set and the mapping below need them.
+        std::vector<PCB_LAYER_ID> etchLayerIds;
+        etchLayerIds.reserve( numCuLayers );
+
+        for( size_t li = 0; li < numCuLayers; ++li )
+        {
+            auto it = resolvedMapping.find( etchNames[li] );
+
+            etchLayerIds.push_back( ( it != resolvedMapping.end() && it->second != PCB_LAYER_ID::UNDEFINED_LAYER )
+                                            ? it->second
+                                            : getNthCopperLayer( li, numCuLayers ) );
+        }
+
+        // Enable all mapped layers first so BOARD::SetLayerName() accepts their names. A new
+        // board comes with unnamed user layers enabled, and those are not ours to keep.
+        LSET enabledLayersMask = m_board.GetEnabledLayers();
+
+        for( PCB_LAYER_ID id : LSET::UserDefinedLayersMask().Seq() )
+        {
+            if( !hasOwnName( id ) )
+                enabledLayersMask.reset( id );
+        }
+
+        for( PCB_LAYER_ID lId : etchLayerIds )
+            enabledLayersMask |= LSET{ lId };
+
+        for( const auto& [name, layerId] : resolvedMapping )
+        {
+            if( layerId != PCB_LAYER_ID::UNDEFINED_LAYER )
+                enabledLayersMask |= LSET{ layerId };
+        }
+
+        m_board.SetEnabledLayers( enabledLayersMask );
+
+        int userLayers = 0;
+
+        for( int u = 0; u < MAX_USER_DEFINED_LAYERS; ++u )
+        {
+            if( enabledLayersMask.Contains( getNthUserLayer( u ) ) )
+            {
+                userLayers++;
+                m_numUserLayersUsed = std::max( m_numUserLayersUsed, u + 1 );
+            }
+        }
+
+        wxLogTrace( traceAllegroBuilder, "After mapping, there are %d user layers", userLayers );
 
         // Apply copper layer mapping
         for( size_t li = 0; li < numCuLayers; ++li )
         {
             const LAYER_INFO layerInfo{ LAYER_INFO::CLASS::ETCH, static_cast<uint8_t>( li ) };
-            const wxString&  layerName = etchLayers[li].m_Name;
 
-            auto it = resolvedMapping.find( layerName );
-            PCB_LAYER_ID lId = ( it != resolvedMapping.end() ) ? it->second
-                                                               : getNthCopperLayer( li, numCuLayers );
-
-            m_customLayerToKiMap[layerInfo] = lId;
-            m_board.SetLayerName( lId, layerName );
+            m_customLayerToKiMap[layerInfo] = etchLayerIds[li];
+            m_board.SetLayerName( etchLayerIds[li], etchNames[li] );
         }
 
+        auto assignUserLayerName = [this]( PCB_LAYER_ID aLayerId, const wxString& aName )
+        {
+            if( !IsUserLayer( aLayerId ) || !m_namedUserLayers.insert( aLayerId ).second )
+                return;
+
+            m_reservedLayerNames.insert( aName );
+            m_board.SetLayerName( aLayerId, aName );
+        };
+
         // Apply non-copper static layer mapping from the handler result
-        for( const auto& [layerInfo, defaultKiLayer] : s_LayerKiMap )
+        for( const LAYER_INFO& layerInfo : staticLayers )
         {
             const wxString displayName = layerInfoDisplayName( layerInfo );
 
@@ -760,7 +930,20 @@ public:
             if( rmIt != resolvedMapping.end() && rmIt->second != PCB_LAYER_ID::UNDEFINED_LAYER )
             {
                 m_staticLayerOverrides[layerInfo] = rmIt->second;
+                assignUserLayerName( rmIt->second, displayName );
             }
+        }
+
+        // Apply pre-mapped optional layers from the handler result
+        for( const wxString& layerName : optionalNames )
+        {
+            PCB_LAYER_ID& kiLayer = m_MappedOptionalLayers.at( layerName );
+            auto          rmIt = resolvedMapping.find( layerName );
+
+            if( rmIt != resolvedMapping.end() && rmIt->second != PCB_LAYER_ID::UNDEFINED_LAYER )
+                kiLayer = rmIt->second;
+
+            assignUserLayerName( kiLayer, layerName );
         }
 
         // Apply custom layer mapping from the handler result
@@ -771,29 +954,18 @@ public:
             if( rmIt != resolvedMapping.end() && rmIt->second != PCB_LAYER_ID::UNDEFINED_LAYER )
             {
                 m_customLayerToKiMap[layerInfo] = rmIt->second;
-                m_board.SetLayerName( rmIt->second, dialogName );
+                m_MappedOptionalLayers.try_emplace( dialogName, rmIt->second );
+                assignUserLayerName( rmIt->second, dialogName );
             }
         }
 
-        // Enable all the layers we ended up mapping to
-        LSET enabledLayersMask = m_board.GetEnabledLayers();
-        int userLayers = 0;
         for( const auto& [name, layerId] : resolvedMapping )
         {
-            if( layerId != PCB_LAYER_ID::UNDEFINED_LAYER )
-                enabledLayersMask |= LSET{ layerId };
-
-            if( IsUserLayer( layerId ) )
-                userLayers++;
-
             wxLogTrace( traceAllegroBuilder, "Mapping Allegro layer '%s' to KiCad layer '%s' (%d)", name,
                         m_board.GetLayerName( layerId ), layerId );
-
-            m_board.SetLayerName( layerId, name );
         }
-        m_board.SetEnabledLayers( enabledLayersMask );
-        wxLogTrace( traceAllegroBuilder, "After mapping, there are %d user layers", userLayers );
-        m_board.GetDesignSettings().SetUserDefinedLayerCount( userLayers );
+
+        m_layersFinalized = true;
     }
 
     PCB_LAYER_ID GetLayer( const LAYER_INFO& aLayerInfo )
@@ -986,10 +1158,51 @@ private:
         return ToLAYER_ID( 2 * ( aNum + 1 ) );
     }
 
+    /**
+     * Return whether a layer carries a name of its own rather than its standard KiCad name.
+     */
+    bool hasOwnName( PCB_LAYER_ID aLayerId ) const
+    {
+        return m_board.GetLayerName( aLayerId ) != m_board.GetStandardLayerName( aLayerId );
+    }
+
+    /**
+     * Return a name close to aName that no layer has taken yet. The name is not claimed, so a
+     * caller that means to keep it has to add it to the reserved names itself.
+     */
+    wxString unusedLayerName( const wxString& aName ) const
+    {
+        wxString name = aName;
+
+        for( int suffix = 2; m_reservedLayerNames.count( name ); ++suffix )
+            name = wxString::Format( wxS( "%s_%d" ), aName, suffix );
+
+        return name;
+    }
+
     static PCB_LAYER_ID getNthUserLayer( int aNum )
     {
         aNum = std::min( aNum, MAX_USER_DEFINED_LAYERS - 1 );
         return ToLAYER_ID( static_cast<int>( User_1 ) + 2 * aNum );
+    }
+
+    /**
+     * Past the last user layer there is nowhere left to put a layer, so everything else lands
+     * on the last one. Say so once, because the merge is not otherwise visible.
+     */
+    void reportUserLayerLimit()
+    {
+        if( m_reportedUserLayerLimit )
+            return;
+
+        m_reportedUserLayerLimit = true;
+
+        m_reporter.Report(
+                wxString::Format( _( "The board uses more layers than the %d KiCad user layers. "
+                                     "The layers that did not fit share '%s'." ),
+                                  MAX_USER_DEFINED_LAYERS,
+                                  m_board.GetStandardLayerName( getNthUserLayer( MAX_USER_DEFINED_LAYERS - 1 ) ) ),
+                RPT_SEVERITY_WARNING );
     }
 
     /**
@@ -1013,9 +1226,28 @@ private:
 
     PCB_LAYER_ID addUserLayer( const wxString& aName )
     {
+        if( m_numUserLayersUsed >= MAX_USER_DEFINED_LAYERS )
+            reportUserLayerLimit();
+
         const PCB_LAYER_ID lId = getNthUserLayer( m_numUserLayersUsed++ );
-        m_board.GetDesignSettings().SetUserDefinedLayerCount( m_board.GetDesignSettings().GetUserDefinedLayerCount() + 1 );
-        m_board.SetLayerName( lId, aName );
+
+        if( !m_board.IsLayerEnabled( lId ) )
+            m_board.SetEnabledLayers( m_board.GetEnabledLayers() | LSET{ lId } );
+
+        // Until the handler has had its say a user layer is only a reservation, and the name
+        // may yet land somewhere else. FinalizeLayers() names it.
+        if( m_layersFinalized && m_namedUserLayers.insert( lId ).second )
+        {
+            wxString safeName = sanitizeLayerName( aName );
+
+            if( safeName.IsEmpty() )
+                safeName = m_board.GetStandardLayerName( lId );
+
+            safeName = unusedLayerName( safeName );
+            m_reservedLayerNames.insert( safeName );
+            m_board.SetLayerName( lId, safeName );
+        }
+
         wxLogTrace( traceAllegroBuilder, "Adding user layer %s: %s", LayerName( lId ), aName );
         return lId;
     }
@@ -1051,7 +1283,17 @@ private:
      * Names used in the layer mapping dialog for custom (non-ETCH, non-static) layers.
      * Populated during FinalizeLayers(), consumed when applying the handler result.
      */
-    std::unordered_map<LAYER_INFO, wxString> m_customLayerDialogNames;
+    std::vector<std::pair<LAYER_INFO, wxString>> m_customLayerDialogNames;
+
+    /**
+     * Every layer name already spoken for, so a new one can be made unique against them.
+     */
+    std::unordered_set<wxString> m_reservedLayerNames;
+
+    /**
+     * The user layers that already carry a name. The first name to reach a layer keeps it.
+     */
+    std::unordered_set<PCB_LAYER_ID> m_namedUserLayers;
 
     /**
      * A record of what we _failed_ to map.
@@ -1067,6 +1309,10 @@ private:
 
     const BRD_DB& m_brdDb;
     BOARD&        m_board;
+    REPORTER&     m_reporter;
+
+    bool m_reportedUserLayerLimit = false;
+    bool m_layersFinalized = false;
 };
 
 
@@ -1075,7 +1321,7 @@ BOARD_BUILDER::BOARD_BUILDER( const BRD_DB& aRawBoard, BOARD& aBoard, REPORTER& 
                               const LAYER_MAPPING_HANDLER& aLayerMappingHandler ) :
         m_brdDb( aRawBoard ), m_board( aBoard ), m_reporter( aReporter ), m_progressReporter( aProgressReporter ),
         m_layerMappingHandler( aLayerMappingHandler ),
-        m_layerMapper( std::make_unique<LAYER_MAPPER>( m_brdDb, m_board, m_layerMappingHandler ) )
+        m_layerMapper( std::make_unique<LAYER_MAPPER>( m_brdDb, m_board, m_layerMappingHandler, m_reporter ) )
 {
     // Internal coordinates are stored in <base> / <divisor> units.
 
@@ -1386,6 +1632,44 @@ wxString BOARD_BUILDER::resolveConstraintSetNameFromField( uint32_t aFieldKey ) 
 }
 
 
+// 0x2C tables have no FIELD_LIST wrapper, so read their raw 0x03 chain
+static std::optional<std::variant<wxString, uint32_t>> firstRawField( const BRD_DB& aDb, uint32_t aFieldsPtr,
+                                                                      uint32_t aEndKey, uint16_t aFieldCode )
+{
+    LL_WALKER fieldWalker{ aFieldsPtr, aEndKey, aDb };
+
+    for( const BLOCK_BASE* block : fieldWalker )
+    {
+        if( block->GetBlockType() != 0x03 )
+            continue;
+
+        const auto& field = static_cast<const BLOCK<BLK_0x03_FIELD>&>( *block ).GetData();
+
+        if( field.m_Hdr1 != aFieldCode )
+            continue;
+
+        switch( field.m_SubType )
+        {
+        case 0x68:
+            if( const std::string* str = std::get_if<std::string>( &field.m_Substruct ) )
+                return wxString( *str );
+
+            break;
+
+        case 0x66:
+        case 0x67:
+        case 0x6A:
+            if( const uint32_t* val = std::get_if<uint32_t>( &field.m_Substruct ) )
+                return *val;
+
+            break;
+        }
+    }
+
+    return std::nullopt;
+}
+
+
 void BOARD_BUILDER::applyConstraintSets()
 {
     wxLogTrace( traceAllegroBuilder, "Importing physical constraint sets from 0x1D blocks" );
@@ -1430,6 +1714,32 @@ void BOARD_BUILDER::applyConstraintSets()
         {
             // Some boards store the name in a 0x03 FIELD block as a schematic cross-reference
             setName = resolveConstraintSetNameFromField( csBlock.m_FieldPtr );
+        }
+
+        // Pre-V172 boards store the name as an index into the 0x36 name table
+        if( setName.IsEmpty() && !isV172Plus && ( csBlock.m_NameStrKey >> 24 ) == 0x03 )
+        {
+            const uint32_t index = csBlock.m_NameStrKey & 0x00FFFFFF;
+
+            LL_WALKER nameTables( m_brdDb.m_Header->m_LL_0x36.m_Head, m_brdDb.m_Header->m_LL_0x36.m_Tail, m_brdDb );
+
+            for( const BLOCK_BASE* tableBlock : nameTables )
+            {
+                if( tableBlock->GetBlockType() != 0x36 )
+                    continue;
+
+                const auto& table = static_cast<const BLOCK<BLK_0x36_DEF_TABLE>&>( *tableBlock ).GetData();
+
+                if( table.m_Code != 0x03 || index >= table.m_Items.size() )
+                    continue;
+
+                const auto& item = std::get<BLK_0x36_DEF_TABLE::X03>( table.m_Items[index] );
+
+                if( item.m_Str16x.has_value() )
+                    setName = wxString( item.m_Str16x.value() );
+
+                break;
+            }
         }
 
         if( setName.IsEmpty() )
@@ -1535,23 +1845,39 @@ void BOARD_BUILDER::applyConstraintSets()
 
         // Field 0x1a0 references the constraint set. It can be an integer (string table key
         // that matches 0x1D.m_NameStrKey) or a direct string (the constraint set name).
-        auto csField = net.m_Fields.GetOptField( FIELD_KEYS::PHYS_CONSTRAINT_SET );
-
-        wxString assignedSetName;
-
-        if( csField.has_value() )
+        auto resolveSetName = [&]( const std::optional<std::variant<wxString, uint32_t>>& aField ) -> wxString
         {
-            if( auto* intVal = std::get_if<uint32_t>( &csField.value() ) )
+            if( !aField.has_value() )
+                return wxEmptyString;
+
+            if( auto* intVal = std::get_if<uint32_t>( &aField.value() ) )
             {
                 auto it = keyToSetName.find( *intVal );
-
-                if( it != keyToSetName.end() )
-                    assignedSetName = it->second;
+                return it != keyToSetName.end() ? it->second : wxString();
             }
-            else if( auto* strVal = std::get_if<wxString>( &csField.value() ) )
+
+            if( auto* strVal = std::get_if<wxString>( &aField.value() ) )
+                return constraintSets.count( *strVal ) ? *strVal : wxString();
+
+            return wxEmptyString;
+        };
+
+        wxString assignedSetName = resolveSetName( net.m_Fields.GetOptField( FIELD_KEYS::PHYS_CONSTRAINT_SET ) );
+
+        // Differential pairs carry the set on their match group table instead of on the net
+        if( assignedSetName.IsEmpty() )
+        {
+            const BLOCK_BASE* netBlock = m_brdDb.GetObjectByKey( net.GetKey() );
+
+            if( netBlock && netBlock->GetBlockType() == BLOCK_TYPE::x1B_NET )
             {
-                if( constraintSets.count( *strVal ) )
-                    assignedSetName = *strVal;
+                const auto& netBlk = static_cast<const BLOCK<BLK_0x1B_NET>&>( *netBlock ).GetData();
+
+                if( const BLK_0x2C_TABLE* table = resolveMatchGroupTable( netBlk ) )
+                {
+                    assignedSetName = resolveSetName( firstRawField( m_brdDb, table->m_Ptr2, table->m_Key,
+                                                                     FIELD_KEYS::PHYS_CONSTRAINT_SET ) );
+                }
             }
         }
 
@@ -1648,15 +1974,15 @@ void BOARD_BUILDER::applyNetConstraints()
 }
 
 
-wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
+const BLK_0x2C_TABLE* BOARD_BUILDER::resolveMatchGroupTable( const BLK_0x1B_NET& aNet ) const
 {
     if( aNet.m_MatchGroupPtr == 0 )
-        return wxEmptyString;
+        return nullptr;
 
     const BLOCK_BASE* block = m_brdDb.GetObjectByKey( aNet.m_MatchGroupPtr );
 
     if( !block )
-        return wxEmptyString;
+        return nullptr;
 
     uint32_t tableKey = 0;
 
@@ -1685,20 +2011,26 @@ wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
     }
     else
     {
-        return wxEmptyString;
+        return nullptr;
     }
 
     if( tableKey == 0 )
-        return wxEmptyString;
+        return nullptr;
 
     // Verify the target is actually a 0x2C TABLE before calling expectBlockByKey to
     // avoid noisy warnings on boards with unexpected pointer chain configurations.
     const BLOCK_BASE* tableBlock = m_brdDb.GetObjectByKey( tableKey );
 
     if( !tableBlock || tableBlock->GetBlockType() != 0x2C )
-        return wxEmptyString;
+        return nullptr;
 
-    const BLK_0x2C_TABLE* tbl = expectBlockByKey<BLK_0x2C_TABLE>( tableKey, 0x2C );
+    return expectBlockByKey<BLK_0x2C_TABLE>( tableKey, 0x2C );
+}
+
+
+wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
+{
+    const BLK_0x2C_TABLE* tbl = resolveMatchGroupTable( aNet );
 
     if( !tbl || tbl->m_StringPtr == 0 )
         return wxEmptyString;
@@ -1706,7 +2038,7 @@ wxString BOARD_BUILDER::resolveMatchGroupName( const BLK_0x1B_NET& aNet ) const
     const wxString& name = m_brdDb.GetString( tbl->m_StringPtr );
 
     wxLogTrace( traceAllegroBuilder, "Resolving match group name for NET '%s': found table at key %#010x, subtype %#x, name '%s'",
-                m_brdDb.GetString( aNet.m_NetName ), tableKey, tbl->m_SubType, name );
+                m_brdDb.GetString( aNet.m_NetName ), tbl->m_Key, tbl->m_SubType, name );
 
     return name;
 }
@@ -3196,14 +3528,26 @@ std::unique_ptr<FOOTPRINT> BOARD_BUILDER::buildFootprint( const BLK_0x2D_FOOTPRI
         if( textClass == LAYER_INFO::CLASS::REF_DES && isSilk )
         {
             // Visible silkscreen refdes updates the built-in REFERENCE field.
+            // A '*' template placeholder keeps the existing reference.
             PCB_FIELD* const refDes = fp->GetField( FIELD_T::REFERENCE );
+            const wxString   existingRef = fp->GetReference();
 
-            // KiCad netlisting requires non-digit + digit annotation.
-            if( !text->GetText().IsEmpty() && !wxIsalpha( text->GetText()[0] ) )
-                text->SetText( wxString( "UNK" ) + text->GetText() );
+            if( text->GetText().Contains( wxS( "*" ) ) )
+            {
+                *refDes = PCB_FIELD( *text, FIELD_T::REFERENCE );
+                refDes->SetText( existingRef );
+                refDes->SetTextAngle( text->GetTextAngle() );
+                refDes->SetVisible( !existingRef.IsEmpty() );
+            }
+            else
+            {
+                // KiCad netlisting requires non-digit + digit annotation.
+                if( !text->GetText().IsEmpty() && !wxIsalpha( text->GetText()[0] ) )
+                    text->SetText( wxString( "UNK" ) + text->GetText() );
 
-            *refDes = PCB_FIELD( *text, FIELD_T::REFERENCE );
-            refDes->SetTextAngle( text->GetTextAngle() ); // Set to absolute orientation
+                *refDes = PCB_FIELD( *text, FIELD_T::REFERENCE );
+                refDes->SetTextAngle( text->GetTextAngle() ); // Set to absolute orientation
+            }
         }
         else if( textClass == LAYER_INFO::CLASS::REF_DES && isAssembly )
         {
@@ -4052,9 +4396,9 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
         layer = F_Cu;
     }
 
-    if( isCopperZone && layer == UNDEFINED_LAYER )
+    if( isCopperZone && !IsCopperLayer( layer ) )
     {
-        wxLogTrace( traceAllegroBuilder, "  Skipping shape on layer %#02x:%#02x - unmapped copper layer",
+        wxLogTrace( traceAllegroBuilder, "  Skipping shape on layer %#02x:%#02x - not a copper layer",
                     layerInfo.m_Class, layerInfo.m_Subclass );
         return nullptr;
     }
@@ -4177,21 +4521,60 @@ std::unique_ptr<ZONE> BOARD_BUILDER::buildZone( const BLOCK_BASE&               
 }
 
 
-std::vector<const BLOCK_BASE*> BOARD_BUILDER::getShapeRelatedBlocks( const BLK_0x28_SHAPE& aShape ) const
+const BLK_0x2C_TABLE* BOARD_BUILDER::resolveBoundaryTable( const BLK_0x28_SHAPE& aShape ) const
 {
-    // Follow pointer chain: BOUNDARY.TablePtr -> 0x2C TABLE -> Ptr1 -> 0x37 -> m_Ptrs
+    uint32_t key = aShape.GetTablePtr();
+
+    // Group nesting is one hop on tested boards. Safety limit to prevent infinite loops on corrupt data.
+    static constexpr int MAX_GROUP_DEPTH = 8;
+
+    // A BOUNDARY that also belongs to a module/replicate group points to a 0x26 block whose
+    // m_GroupPtr references the parent group and whose m_MemberPtr references the shape's 0x2C table.
+    for( int depth = 0; depth < MAX_GROUP_DEPTH && key != 0; ++depth )
+    {
+        const BLOCK_BASE* block = m_brdDb.GetObjectByKey( key );
+
+        if( !block )
+        {
+            reportMissingBlock( key, 0x2C );
+            return nullptr;
+        }
+
+        if( block->GetBlockType() == 0x26 )
+        {
+            key = BlockDataAs<BLK_0x26_MATCH_GROUP>( *block ).m_MemberPtr;
+            continue;
+        }
+
+        if( block->GetBlockType() == 0x2C )
+            return &BlockDataAs<BLK_0x2C_TABLE>( *block );
+
+        // Non-zone partition boundaries use a 0x26 whose m_MemberPtr points back to the 0x28 shape.
+        if( depth == 0 )
+            reportUnexpectedBlockType( block->GetBlockType(), 0x2C, key, block->GetOffset() );
+
+        return nullptr;
+    }
+
+    if( key != 0 )
+    {
+        wxLogTrace( traceAllegroBuilder, "  Gave up resolving the 0x2C table of BOUNDARY %#010x after %d hops",
+                    aShape.m_Key, MAX_GROUP_DEPTH );
+    }
+
+    return nullptr;
+}
+
+
+std::vector<const BLOCK_BASE*> BOARD_BUILDER::getShapeRelatedBlocks( const BLK_0x2C_TABLE* aTable ) const
+{
+    // Follow pointer chain: 0x2C TABLE -> Ptr1 -> 0x37 -> m_Ptrs
     std::vector<const BLOCK_BASE*> ret;
-    uint32_t                       tableKey = aShape.GetTablePtr();
 
-    if( tableKey == 0 )
+    if( !aTable )
         return ret;
 
-    const BLK_0x2C_TABLE* tbl = expectBlockByKey<BLK_0x2C_TABLE>( tableKey, 0x2C );
-
-    if( !tbl )
-        return ret;
-
-    const BLK_0x37_PTR_ARRAY* ptrArray = expectBlockByKey<BLK_0x37_PTR_ARRAY>( tbl->m_Ptr1, 0x37 );
+    const BLK_0x37_PTR_ARRAY* ptrArray = expectBlockByKey<BLK_0x37_PTR_ARRAY>( aTable->m_Ptr1, 0x37 );
 
     if( !ptrArray || ptrArray->m_Count == 0 )
         return ret;
@@ -4309,7 +4692,7 @@ void BOARD_BUILDER::createZones()
             if( !layerIsZone( shapeData.m_Layer ) )
                 continue;
 
-            zone = buildZone( *block, getShapeRelatedBlocks( shapeData ), zoneFillHandler );
+            zone = buildZone( *block, getShapeRelatedBlocks( resolveBoundaryTable( shapeData ) ), zoneFillHandler );
             layerInfo = shapeData.m_Layer;
             break;
         }

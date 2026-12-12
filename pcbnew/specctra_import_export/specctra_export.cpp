@@ -468,30 +468,14 @@ PADSTACK* SPECCTRA_DB::makePADSTACK( BOARD* aBoard, PAD* aPad )
     case PAD_SHAPE::ROUNDRECT:
     {
         // Export the shape as as polygon, round rect does not exist as primitive
-        const int      circleToSegmentsCount = 36;
         int            rradius = aPad->GetRoundRectCornerRadius( ::PADSTACK::ALL_LAYERS );
         SHAPE_POLY_SET cornerBuffer;
+        bool           doChamfer = aPad->GetShape( ::PADSTACK::ALL_LAYERS ) == PAD_SHAPE::CHAMFERED_RECT;
 
-        // Use a slightly bigger shape because the round corners are approximated by
-        // segments, giving to the polygon a slightly smaller shape than the actual shape
-
-        /* calculates the coeff to compensate radius reduction of holes clearance
-         * due to the segment approx.
-         * For a circle the min radius is radius * cos( 2PI / s_CircleToSegmentsCount / 2)
-         * correctionFactor is cos( PI/s_CircleToSegmentsCount  )
-         */
-        double correctionFactor = cos( M_PI / (double) circleToSegmentsCount );
-        int    extra_clearance = KiROUND( rradius * ( 1.0 - correctionFactor ) );
-        VECTOR2I psize = padSize;
-        psize.x += extra_clearance * 2;
-        psize.y += extra_clearance * 2;
-        rradius += extra_clearance;
-        bool doChamfer = aPad->GetShape( ::PADSTACK::ALL_LAYERS ) == PAD_SHAPE::CHAMFERED_RECT;
-
-        TransformRoundChamferedRectToPolygon( cornerBuffer, VECTOR2I( 0, 0 ), psize, ANGLE_0,
-                rradius, aPad->GetChamferRectRatio( ::PADSTACK::ALL_LAYERS ),
-                doChamfer ? aPad->GetChamferPositions( ::PADSTACK::ALL_LAYERS ) : 0,
-                0, aPad->GetMaxError(), ERROR_INSIDE );
+        TransformRoundChamferedRectToPolygon( cornerBuffer, VECTOR2I( 0, 0 ), padSize, ANGLE_0, rradius,
+                                              aPad->GetChamferRectRatio( ::PADSTACK::ALL_LAYERS ),
+                                              doChamfer ? aPad->GetChamferPositions( ::PADSTACK::ALL_LAYERS ) : 0,
+                                              0, aPad->GetMaxError(), ERROR_OUTSIDE );
 
         SHAPE_LINE_CHAIN& polygonal_shape = cornerBuffer.Outline( 0 );
 
@@ -513,8 +497,7 @@ PADSTACK* SPECCTRA_DB::makePADSTACK( BOARD* aBoard, PAD* aPad )
 
             for( int idx = 0; idx < polygonal_shape.PointCount(); idx++ )
             {
-                POINT corner( scale( polygonal_shape.CPoint( idx ).x ),
-                              scale( -polygonal_shape.CPoint( idx ).y ) );
+                POINT corner( scale( polygonal_shape.CPoint( idx ).x ), scale( -polygonal_shape.CPoint( idx ).y ) );
                 corner += dsnOffset;
                 polygon->AppendPoint( corner );
 
@@ -864,16 +847,18 @@ IMAGE* SPECCTRA_DB::makeIMAGE( BOARD* aBoard, FOOTPRINT* aFootprint )
         // T_place_keepout, T_via_keepout, T_wire_keepout,
         // T_bend_keepout, T_elongate_keepout, T_keepout.
         // Pcbnew knows only T_keepout, T_via_keepout and T_wire_keepout
+        // Rule areas that allow tracks and vias mean nothing to the router
+        if( !zone->GetDoNotAllowVias() && !zone->GetDoNotAllowTracks() )
+            continue;
+
         DSN_T keepout_type;
 
         if( zone->GetDoNotAllowVias() && zone->GetDoNotAllowTracks() )
             keepout_type = T_keepout;
         else if( zone->GetDoNotAllowVias() )
             keepout_type = T_via_keepout;
-        else if( zone->GetDoNotAllowTracks() )
-            keepout_type = T_wire_keepout;
         else
-            keepout_type = T_keepout;
+            keepout_type = T_wire_keepout;
 
         // Now, build keepout polygon on each copper layer where the zone
         // keepout is living (keepout zones can live on many copper layers)
@@ -1318,16 +1303,18 @@ void SPECCTRA_DB::FromBOARD( BOARD* aBoard )
             // Keepout areas have a type: T_place_keepout, T_via_keepout, T_wire_keepout,
             // T_bend_keepout, T_elongate_keepout, T_keepout.
             // Pcbnew knows only T_keepout, T_via_keepout and T_wire_keepout
+            // Rule areas that allow tracks and vias mean nothing to the router
+            if( !zone->GetDoNotAllowVias() && !zone->GetDoNotAllowTracks() )
+                continue;
+
             DSN_T keepout_type;
 
             if( zone->GetDoNotAllowVias() && zone->GetDoNotAllowTracks() )
                 keepout_type = T_keepout;
             else if( zone->GetDoNotAllowVias() )
                 keepout_type = T_via_keepout;
-            else if( zone->GetDoNotAllowTracks() )
-                keepout_type = T_wire_keepout;
             else
-                keepout_type = T_keepout;
+                keepout_type = T_wire_keepout;
 
             // Now, build keepout polygon on each copper layer where the zone
             // keepout is living (keepout zones can live on many copper layers)

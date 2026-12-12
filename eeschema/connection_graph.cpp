@@ -295,7 +295,8 @@ void CONNECTION_SUBGRAPH::getAllConnectedItems( std::set<std::pair<SCH_SHEET_PAT
 
     while( sg->m_absorbed_by )
     {
-        wxCHECK2( sg->m_graph == sg->m_absorbed_by->m_graph, continue );
+        // A broken chain must abandon the walk, never retry the same link forever
+        wxCHECK2( sg->m_graph == sg->m_absorbed_by->m_graph, return );
         sg = sg->m_absorbed_by;
     }
 
@@ -622,7 +623,10 @@ void CONNECTION_GRAPH::Merge( CONNECTION_GRAPH& aGraph )
                std::back_inserter( m_items ) );
 
     for( SCH_ITEM* item : aGraph.m_items )
+    {
         item->SetConnectionGraph( this );
+        item->registerConnectivityOwner( m_lifetime );
+    }
 
     std::copy( aGraph.m_subgraphs.begin(), aGraph.m_subgraphs.end(),
                std::back_inserter( m_subgraphs ) );
@@ -661,6 +665,7 @@ void CONNECTION_GRAPH::Merge( CONNECTION_GRAPH& aGraph )
     // to the item so a later removal could no longer find them.
     for( auto& [key, value] : aGraph.m_item_to_subgraph_map )
     {
+        key->registerConnectivityOwner( m_lifetime );
         std::vector<CONNECTION_SUBGRAPH*>& existing = m_item_to_subgraph_map[key];
 
         for( CONNECTION_SUBGRAPH* sg : value )
@@ -701,6 +706,7 @@ void CONNECTION_GRAPH::ExchangeItem( SCH_ITEM* aOldItem, SCH_ITEM* aNewItem )
 
         m_item_to_subgraph_map.erase( it );
         m_item_to_subgraph_map.emplace( aNew, std::move( sgs ) );
+        aNew->registerConnectivityOwner( m_lifetime );
 
         for( auto it2 = m_items.begin(); it2 != m_items.end(); ++it2 )
         {
@@ -1027,6 +1033,49 @@ std::set<std::pair<SCH_SHEET_PATH, SCH_ITEM*>> CONNECTION_GRAPH::ExtractAffected
         }
     }
 
+    // A survivor linked into the removal set would be left with stale links, so it is rebuilt with it
+    auto links_into = [&subgraphs]( const CONNECTION_SUBGRAPH* aSubgraph ) -> bool
+    {
+        if( aSubgraph->m_hier_parent && subgraphs.contains( aSubgraph->m_hier_parent ) )
+            return true;
+
+        for( CONNECTION_SUBGRAPH* child : aSubgraph->m_hier_children )
+        {
+            if( subgraphs.contains( child ) )
+                return true;
+        }
+
+        for( const auto* links : { &aSubgraph->m_bus_neighbors, &aSubgraph->m_bus_parents } )
+        {
+            for( const auto& [member, linked] : *links )
+            {
+                for( CONNECTION_SUBGRAPH* sg : linked )
+                {
+                    if( subgraphs.contains( sg ) )
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    };
+
+    for( bool grown = true; grown; )
+    {
+        grown = false;
+
+        for( CONNECTION_SUBGRAPH* sg : m_subgraphs )
+        {
+            if( subgraphs.contains( sg ) || !links_into( sg ) )
+                continue;
+
+            const size_t before = subgraphs.size();
+
+            traverse_subgraph( sg );
+            grown |= subgraphs.size() != before;
+        }
+    }
+
     removeSubgraphs( subgraphs );
 
     for( const auto& [path, item] : retvals )
@@ -1038,6 +1087,8 @@ std::set<std::pair<SCH_SHEET_PATH, SCH_ITEM*>> CONNECTION_GRAPH::ExtractAffected
 
 void CONNECTION_GRAPH::RemoveItem( SCH_ITEM* aItem )
 {
+    std::erase( m_items, aItem );
+
     auto it = m_item_to_subgraph_map.find( aItem );
 
     if( it == m_item_to_subgraph_map.end() )
@@ -1053,7 +1104,6 @@ void CONNECTION_GRAPH::RemoveItem( SCH_ITEM* aItem )
         subgraph->RemoveItem( aItem );
     }
 
-    std::erase( m_items, aItem );
     m_item_to_subgraph_map.erase( it );
 }
 
@@ -1209,6 +1259,37 @@ void CONNECTION_GRAPH::removeSubgraphs( std::set<CONNECTION_SUBGRAPH*>& aSubgrap
             it = m_bus_name_to_code_map.erase( it );
         else
             ++it;
+    }
+
+    // Survivors can hold links to removed subgraphs that the removed side does not mirror, such as the
+    // additional hierarchy parents, and would dereference freed memory on the next incremental update
+    for( CONNECTION_SUBGRAPH* survivor : m_subgraphs )
+    {
+        if( survivor->m_hier_parent && aSubgraphs.contains( survivor->m_hier_parent ) )
+            survivor->m_hier_parent = nullptr;
+
+        std::erase_if( survivor->m_hier_children,
+                       [&]( CONNECTION_SUBGRAPH* aChild )
+                       {
+                           return aSubgraphs.contains( aChild );
+                       } );
+
+        for( auto* links : { &survivor->m_bus_neighbors, &survivor->m_bus_parents } )
+        {
+            for( auto it = links->begin(); it != links->end(); )
+            {
+                std::erase_if( it->second,
+                               [&]( CONNECTION_SUBGRAPH* aLinked )
+                               {
+                                   return aSubgraphs.contains( aLinked );
+                               } );
+
+                if( it->second.empty() )
+                    it = links->erase( it );
+                else
+                    ++it;
+            }
+        }
     }
 
     for( CONNECTION_SUBGRAPH* sg : aSubgraphs )
@@ -1606,6 +1687,7 @@ void CONNECTION_GRAPH::buildItemSubGraphs()
 
                 connection->SetSubgraphCode( subgraph->m_code );
                 m_item_to_subgraph_map[item].push_back( subgraph );
+                item->registerConnectivityOwner( m_lifetime );
 
                 std::list<SCH_ITEM*> memberlist;
 
@@ -1638,6 +1720,7 @@ void CONNECTION_GRAPH::buildItemSubGraphs()
                     {
                         connected_conn->SetSubgraphCode( subgraph->m_code );
                         m_item_to_subgraph_map[connected_item].push_back( subgraph );
+                        connected_item->registerConnectivityOwner( m_lifetime );
                         subgraph->AddItem( connected_item );
                         const SCH_ITEM_VEC& citemset = connected_item->ConnectedItems( sheet );
 
@@ -3660,7 +3743,7 @@ int CONNECTION_GRAPH::RunERC()
 {
     int error_count = 0;
 
-    wxCHECK_MSG( m_schematic, true, wxS( "Null m_schematic in CONNECTION_GRAPH::RunERC" ) );
+    wxCHECK_MSG( m_schematic, 0, wxS( "Null m_schematic in CONNECTION_GRAPH::RunERC" ) );
 
     ERC_SETTINGS& settings = m_schematic->ErcSettings();
 

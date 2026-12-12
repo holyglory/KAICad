@@ -63,6 +63,9 @@ set( QA_EESCHEMA_SRCS
     sch_io/pads/test_pads_sch_import.cpp
     sch_io/geda/test_geda_sch_import.cpp
     sch_io/cadstar/test_issue14447_arc_connection.cpp
+    sch_io/cadstar/test_issue26025_pin_renumber.cpp
+    sch_io/cadstar/test_issue26030_net_label_split.cpp
+    sch_io/cadstar/test_issue26031_wire_over_pin.cpp
 
     erc/test_erc_four_way.cpp
 	erc/test_erc_label_not_connected.cpp
@@ -92,6 +95,7 @@ set( QA_EESCHEMA_SRCS
     test_issue24314_power_flag_designators.cpp
     test_annotation_units_integration.cpp
     test_connectivity_algo.cpp
+    test_lib_symbol_jumper_pins.cpp
     test_issue18119_bus_hierarchy.cpp
     test_issue18299_bus_member_rename.cpp
     test_issue23840_bus_group_to_vector.cpp
@@ -148,6 +152,8 @@ set( QA_EESCHEMA_SRCS
     test_issue24403_directive_label_i18n.cpp
     test_issue24297_http_migrate.cpp
     test_issue24606_derived_symbol_fields.cpp
+    test_issue25606_derived_symbol_footprint.cpp
+    test_issue25900_delete_base_symbol.cpp
     test_issue23687_sim_value_field.cpp
     test_nc_pin_connectivity.cpp
     test_crossing_label.cpp
@@ -216,6 +222,7 @@ set( QA_EESCHEMA_SRCS
     test_symbol_clipboard_export.cpp
     test_schematic_clipboard_export.cpp
     test_autoplace_fields.cpp
+    test_field_case_conflicts.cpp
 )
 
 # Database library tests need a live ODBC driver, so gate them the same way the common suite does.

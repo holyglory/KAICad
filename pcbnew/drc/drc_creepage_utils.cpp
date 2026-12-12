@@ -20,6 +20,8 @@
     * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
     */
 
+#include <optional>
+
 #include "drc/drc_creepage_utils.h"
 
 #include <geometry/intersection.h>
@@ -1504,18 +1506,18 @@ std::vector<PATH_CONNECTION> CU_SHAPE_SEGMENT::Paths( const CU_SHAPE_ARC& aS2, d
 
     CU_SHAPE_CIRCLE  csc1( aS2.GetStartPoint(), halfWidth2 );
     CU_SHAPE_CIRCLE  csc2( aS2.GetEndPoint(), halfWidth2 );
-    PATH_CONNECTION* bestPath = nullptr;
+    std::optional<PATH_CONNECTION> bestPath;
 
     for( PATH_CONNECTION& pc : this->Paths( csc1, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
     for( PATH_CONNECTION& pc : this->Paths( csc2, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
     CU_SHAPE_CIRCLE csc3( s_start, halfWidth1 );
@@ -1524,14 +1526,14 @@ std::vector<PATH_CONNECTION> CU_SHAPE_SEGMENT::Paths( const CU_SHAPE_ARC& aS2, d
     for( PATH_CONNECTION& pc : csc3.Paths( aS2, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
 
     for( PATH_CONNECTION& pc : csc4.Paths( aS2, aMaxWeight, aMaxSquaredWeight ) )
     {
         if( !bestPath || ( bestPath->weight > pc.weight ) )
-            bestPath = &pc;
+            bestPath = pc;
     }
 
     if( bestPath )
@@ -2991,6 +2993,9 @@ std::shared_ptr<GRAPH_NODE> CREEPAGE_GRAPH::AddNetElements( int aNetCode, PCB_LA
             if( pad->GetNetCode() != aNetCode || !pad->IsOnLayer( aLayer ) )
                 continue;
 
+            if( pad->HasCopperRemoved( aLayer ) )
+                continue;
+
             if( std::shared_ptr<SHAPE> padShape = pad->GetEffectiveShape( aLayer ) )
                 Addshape( *padShape, virtualNode, pad );
         }
@@ -2999,6 +3004,9 @@ std::shared_ptr<GRAPH_NODE> CREEPAGE_GRAPH::AddNetElements( int aNetCode, PCB_LA
     for( PCB_TRACK* track : m_board.Tracks() )
     {
         if( track->GetNetCode() != aNetCode || !track->IsOnLayer( aLayer ) )
+            continue;
+
+        if( track->Type() == PCB_VIA_T && static_cast<const PCB_VIA*>( track )->HasCopperRemoved( aLayer ) )
             continue;
 
         if( std::shared_ptr<SHAPE> shape = track->GetEffectiveShape() )

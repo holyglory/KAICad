@@ -102,22 +102,23 @@ wxString JOB::ResolveOutputPath( const wxString& aPath, bool aPathIsDirectory, P
     std::function<bool( wxString* )> textResolver =
             [&]( wxString* token ) -> bool
             {
+                if( TextVarOverrideResolver( token ) )
+                    return true;
+
                 if( m_titleBlock.TextVarResolver( token, aProject ) )
                     return true;
+
                 if( aProject )
                     return aProject->TextVarResolver( token );
+
                 return false;
             };
 
+    // Jobsets authored on Windows must still resolve on other platforms
     wxString outPath = aPath;
-
-    // Normalize backslash path separators to forward slashes before expanding text variables.
-    // ExpandTextVars treats \${ as an escape sequence, which misinterprets Windows paths like
-    // "subdir\${REVISION}_file.txt" where the backslash is a path separator, not an escape.
     outPath.Replace( wxT( "\\" ), wxT( "/" ) );
 
-    outPath = ExpandTextVars( outPath, &textResolver );
-    outPath = ExpandEnvVarSubstitutions( outPath, aProject );
+    outPath = ExpandPathVariables( outPath, aProject, &textResolver );
 
     if( !m_tempOutputDirectory.IsEmpty() )
     {
@@ -168,6 +169,20 @@ void JOB::SetConfiguredOutputPath( const wxString& aPath )
     // A newly configured path must take precedence over any transient working path left over
     // from a prior run that fell back to a generated filename.
     m_workingOutputPath.clear();
+}
+
+
+bool JOB::TextVarOverrideResolver( wxString* aToken ) const
+{
+    wxCHECK( aToken, false );
+
+    if( m_varOverrides.count( *aToken ) )
+    {
+        *aToken = m_varOverrides.at( *aToken );
+        return true;
+    }
+
+    return false;
 }
 
 

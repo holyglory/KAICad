@@ -190,6 +190,9 @@ PGM_BASE::~PGM_BASE()
 
 void PGM_BASE::Destroy()
 {
+    // Clean up library IO plugins before static destruction
+    m_library_manager.reset();
+
     KICAD_CURL::Cleanup();
 
     APP_MONITOR::SENTRY::Instance()->Cleanup();
@@ -355,7 +358,11 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aSkipPyInit, bool aIsUnitTest )
 
     APP_MONITOR::SENTRY::Instance()->AddTag( "kicad.app", pgm_name );
 
-    wxInitAllImageHandlers();
+    // A host process may have registered some already, and wx logs every duplicate
+    {
+        wxLogNull noImageLog;
+        wxInitAllImageHandlers();
+    }
 
     // libpng warnings such as "iCCP: known incorrect sRGB profile" otherwise pop up for
     // benign plugin and user images; load failures are still reported by the callers

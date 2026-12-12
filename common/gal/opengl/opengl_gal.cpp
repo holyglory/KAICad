@@ -549,10 +549,7 @@ OPENGL_GAL::~OPENGL_GAL()
         if( m_instanceCounter == 0 )
         {
             if( gl_mgr->LockCtx( m_glMainContext, this ) && m_isBitmapFontLoaded )
-            {
                 glDeleteTextures( 1, &g_fontTexture );
-                m_isBitmapFontLoaded = false;
-            }
 
             gl_mgr->UnlockCtx( m_glMainContext );
             gl_mgr->DestroyCtx( m_glMainContext );
@@ -561,6 +558,10 @@ OPENGL_GAL::~OPENGL_GAL()
                         m_glMainContext );
 
             m_glMainContext = nullptr;
+
+            // The texture dies with the context even when it could not be made current to delete it
+            g_fontTexture = 0;
+            m_isBitmapFontLoaded = false;
         }
     }
 }
@@ -3074,12 +3075,7 @@ void OPENGL_GAL::init()
         throw std::runtime_error( "Requested texture size is not supported" );
     }
 
-#if wxCHECK_VERSION( 3, 3, 3 )
-    wxGLCanvas::SetSwapInterval( -1 );
-    m_swapInterval = wxGLCanvas::GetSwapInterval();
-#else
     m_swapInterval = GL_UTILS::SetSwapInterval( this, -1 );
-#endif
 
     m_cachedManager = new VERTEX_MANAGER( true );
     m_nonCachedManager = new VERTEX_MANAGER( false );

@@ -1,5 +1,5 @@
 ##########################################################################
-# Build KiCad on Windows and save the results
+# Build KiCad on macOS and save the results
 ##########################################################################
 macos_build:
   stage: build
@@ -13,9 +13,11 @@ macos_build:
   script:
     - mkdir -p build/macos
     - cd build/macos
+    # kicad-mac-builder master no longer builds Python or wxPython, so 10.0 keeps its own
+    # Python 3.9 / wxPython / wx 3.2.4 stack and toolchain outside the builder tree
     - cmake
       -G Ninja
-      -DCMAKE_TOOLCHAIN_FILE=/Users/$USER/kicad-mac-builder/toolchain/kicad-mac-builder.cmake
+      -DCMAKE_TOOLCHAIN_FILE=/Users/$USER/kicad-10-deps/kicad-10.cmake
       ../../
     - cmake --build . 2>&1 | tee compilation_log.txt
     - cd ../../

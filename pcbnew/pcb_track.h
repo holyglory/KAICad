@@ -123,7 +123,7 @@ public:
     void SetLocalSolderMaskMargin( std::optional<int> aMargin ) { m_solderMaskMargin = aMargin; }
     std::optional<int> GetLocalSolderMaskMargin() const         { return m_solderMaskMargin; }
 
-    int GetSolderMaskExpansion() const;
+    virtual int GetSolderMaskExpansion() const;
 
     // Virtual function
     bool IsOnLayer( PCB_LAYER_ID aLayer ) const override;
@@ -265,6 +265,15 @@ public:
     { }
 
     PCB_ARC( BOARD_ITEM* aParent, const SHAPE_ARC* aArc );
+
+#ifndef SWIG
+    /**
+     * Create a PCB_ARC through the three points, or a PCB_TRACK segment when they are straight.
+     * Layer, width and net are left for the caller.
+     */
+    static std::unique_ptr<PCB_TRACK> CreateFromThreePoints( BOARD_ITEM* aParent, const VECTOR2I& aStart,
+                                                             const VECTOR2I& aMid, const VECTOR2I& aEnd );
+#endif
 
     void CopyFrom( const BOARD_ITEM* aOther ) override;
 
@@ -510,7 +519,7 @@ public:
     FILLING_MODE GetFillingMode() const;
 
     bool IsTented( PCB_LAYER_ID aLayer ) const override;
-    int GetSolderMaskExpansion() const;
+    int  GetSolderMaskExpansion() const override;
 
     PCB_LAYER_ID GetLayer() const override;
     void SetLayer( PCB_LAYER_ID aLayer ) override;
@@ -734,6 +743,24 @@ public:
      * @return the diameter to knockout on this layer, or 0 if layer is not affected
      */
     int GetPostMachiningKnockout( PCB_LAYER_ID aLayer ) const;
+
+    /**
+     * @see PADSTACK::MachiningKnockout
+     *
+     * A result of zero is equivalent to IsBackdrilledOrPostMachined() returning false.
+     */
+    int GetBackdrillOrPostMachiningKnockout( PCB_LAYER_ID aLayer ) const;
+
+    /**
+     * Check whether backdrilling or post-machining left no copper at all on a layer.
+     *
+     * A narrower operation only hollows the barrel and leaves an annular ring, which still
+     * conducts and whose outer edge is unmoved, so this is stricter than
+     * IsBackdrilledOrPostMachined().
+     *
+     * @param aLayer the copper layer to check
+     */
+    bool HasCopperRemoved( PCB_LAYER_ID aLayer ) const;
 
     void SetPrimaryDrillFilled( const std::optional<bool>& aFilled );
     void SetPrimaryDrillFilledFlag( bool aFilled );

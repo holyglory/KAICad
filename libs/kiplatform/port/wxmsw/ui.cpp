@@ -77,9 +77,21 @@ bool KIPLATFORM::UI::IsWindowActive( wxWindow* aWindow )
 }
 
 
-void KIPLATFORM::UI::EnsureVisible( wxWindow* aWindow )
+void KIPLATFORM::UI::RunWhenActive( wxWindow* aWindow, std::function<void()> aFunction )
 {
-    // Not needed on this platform
+    aFunction();
+}
+
+
+void KIPLATFORM::UI::SetFocusWhenActive( wxWindow* aWindow )
+{
+    aWindow->SetFocus();
+}
+
+
+bool KIPLATFORM::UI::ActivateWithoutPresenting( wxWindow* aWindow )
+{
+    return false;
 }
 
 
@@ -152,6 +164,12 @@ void KIPLATFORM::UI::SetOverlayScrolling( const wxWindow* aWindow, bool overlay 
 
 
 bool KIPLATFORM::UI::AllowIconsInMenus()
+{
+    return true;
+}
+
+
+bool KIPLATFORM::UI::SupportsKeyState()
 {
     return true;
 }

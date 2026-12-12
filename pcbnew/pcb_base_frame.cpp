@@ -248,7 +248,7 @@ void PCB_BASE_FRAME::FocusOnItem( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer, bool a
 }
 
 
-void PCB_BASE_FRAME::FocusOnItems( std::vector<BOARD_ITEM*> aItems, PCB_LAYER_ID aLayer, bool aAllowScroll )
+void PCB_BASE_FRAME::FocusOnItems( const std::vector<BOARD_ITEM*>& aItems, PCB_LAYER_ID aLayer, bool aAllowScroll )
 {
     static std::vector<KIID> lastBrightenedItemIDs;
 
@@ -940,6 +940,9 @@ void PCB_BASE_FRAME::CommonSettingsChanged( int aFlags )
     settings->LoadColors( GetColorSettings( true ) );
     settings->LoadDisplayOptions( GetDisplayOptions() );
     settings->m_ForceShowFieldsWhenFPSelected = GetPcbNewSettings()->m_Display.m_ForceShowFieldsWhenFPSelected;
+    settings->m_PadClearance = GetViewerSettingsBase()->m_ViewersDisplay.m_PadClearance;
+    settings->m_UseViaColorForNormalTHPadstacks =
+            GetViewerSettingsBase()->m_ViewersDisplay.m_UseViaColorForNormalTHPadstacks;
 
     if( aFlags & TEXTVARS_CHANGED )
         GetBoard()->SynchronizeProperties();
@@ -1036,6 +1039,9 @@ void PCB_BASE_FRAME::ActivateGalCanvas()
     settings->LoadDisplayOptions( displ_opts );
     settings->LoadColors( GetColorSettings() );
     settings->m_ForceShowFieldsWhenFPSelected = GetPcbNewSettings()->m_Display.m_ForceShowFieldsWhenFPSelected;
+    settings->m_PadClearance = GetViewerSettingsBase()->m_ViewersDisplay.m_PadClearance;
+    settings->m_UseViaColorForNormalTHPadstacks =
+            GetViewerSettingsBase()->m_ViewersDisplay.m_UseViaColorForNormalTHPadstacks;
 
     view->RecacheAllItems();
     canvas->SetEventDispatcher( m_toolDispatcher );

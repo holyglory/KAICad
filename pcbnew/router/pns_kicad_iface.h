@@ -102,6 +102,8 @@ public:
 
     PCB_LAYER_ID GetBoardLayerFromPNSLayer( int aLayer ) const override;
     int GetPNSLayerFromBoardLayer( PCB_LAYER_ID aLayer ) const override;
+    void RemoveBoardConnected( const std::vector<const PNS::ITEM*>& aJoined,
+                               std::set<PNS::ITEM*>& aItems ) const override;
 
     void SetStartLayerFromPCBNew( PCB_LAYER_ID aLayer );
     void SetStartLayerFromPNS( int aLayer ) { m_startLayer = aLayer; }
@@ -185,6 +187,7 @@ protected:
     std::unordered_set<BOARD_ITEM*> m_hiddenItems;
 
     std::unordered_map<BOARD_ITEM*, EDA_GROUP*>               m_itemGroups;
+    std::unordered_set<BOARD_ITEM*>                           m_removedItems;
     std::unordered_map<BOARD_ITEM*, std::vector<BOARD_ITEM*>> m_replacementMap;
 
     PCB_TOOL_BASE*                  m_tool;

@@ -22,6 +22,7 @@
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <qa_utils/file_utils.h>
 #include <pcbnew_utils/board_test_utils.h>
 #include <board.h>
 #include <board_design_settings.h>
@@ -32,6 +33,9 @@
 #include <drc/drc_engine.h>
 #include <core/profile.h>
 #include <settings/settings_manager.h>
+#include <geometry/shape_poly_set.h>
+
+#include <fstream>
 
 
 struct DRC_SOLDER_MASK_EXPANSION_TEST_FIXTURE
@@ -208,4 +212,210 @@ BOOST_FIXTURE_TEST_CASE( SolderMaskExpansionPerformance, DRC_SOLDER_MASK_EXPANSI
     BOOST_CHECK_MESSAGE( timer.msecs() < 500.0,
                          wxString::Format( "GetSolderMaskExpansion too slow: %0.1f ms for %d calls",
                                            timer.msecs(), totalCalls ) );
+}
+
+
+static const char* PADS_ONLY_RULE = "(version 1)"
+                                    "(rule pads (constraint solder_mask_expansion (opt 0mm))"
+                                    "           (condition \"A.Type == 'Pad'\"))";
+
+
+struct MASK_EXPANSION_RULE_FIXTURE
+{
+    MASK_EXPANSION_RULE_FIXTURE() :
+            m_tempDir( "kicad_qa_mask_rules" ),
+            m_board( std::make_unique<BOARD>() )
+    {
+        m_board->GetDesignSettings().m_SolderMaskExpansion = pcbIUScale.mmToIU( 0.05 );
+
+        m_via = new PCB_VIA( m_board.get() );
+        m_via->SetLayerPair( F_Cu, B_Cu );
+        m_via->SetWidth( PADSTACK::ALL_LAYERS, pcbIUScale.mmToIU( 0.6 ) );
+        m_via->SetDrill( pcbIUScale.mmToIU( 0.3 ) );
+        m_board->Add( m_via );
+
+        m_track = new PCB_TRACK( m_board.get() );
+        m_track->SetLayer( F_Cu );
+        m_track->SetWidth( pcbIUScale.mmToIU( 0.6 ) );
+        m_track->SetHasSolderMask( true );
+        m_board->Add( m_track );
+
+        m_shape = new PCB_SHAPE( m_board.get(), SHAPE_T::SEGMENT );
+        m_shape->SetLayer( F_Cu );
+        m_shape->SetWidth( pcbIUScale.mmToIU( 0.6 ) );
+        m_shape->SetHasSolderMask( true );
+        m_board->Add( m_shape );
+    }
+
+    void LoadRules( const char* aRules )
+    {
+        wxString path = wxString::FromUTF8( ( m_tempDir.Path() / "rules.kicad_dru" ).string() );
+
+        std::ofstream( path.ToStdString() ) << aRules;
+
+        BOARD_DESIGN_SETTINGS& bds = m_board->GetDesignSettings();
+
+        bds.m_DRCEngine = std::make_shared<DRC_ENGINE>( m_board.get(), &bds );
+        bds.m_DRCEngine->InitEngine( wxFileName( path ) );
+
+        BOOST_REQUIRE( bds.m_DRCEngine->HasRulesForConstraintType( SOLDER_MASK_EXPANSION_CONSTRAINT ) );
+    }
+
+    KI_TEST::SCOPED_TEMP_DIR m_tempDir;
+    std::unique_ptr<BOARD>   m_board;
+    PCB_VIA*                 m_via;
+    PCB_TRACK*               m_track;
+    PCB_SHAPE*               m_shape;
+};
+
+
+BOOST_FIXTURE_TEST_CASE( ViaFollowsMatchingMaskExpansionRule, MASK_EXPANSION_RULE_FIXTURE )
+{
+    LoadRules( "(version 1)"
+               "(rule vias (constraint solder_mask_expansion (opt 0mm))"
+               "           (condition \"A.Type == 'Via'\"))" );
+
+    BOOST_CHECK_EQUAL( m_via->GetSolderMaskExpansion(), 0 );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( ViaFollowsUnconditionedMaskExpansionRule, MASK_EXPANSION_RULE_FIXTURE )
+{
+    LoadRules( "(version 1)(rule all (constraint solder_mask_expansion (opt 0.2mm)))" );
+
+    BOOST_CHECK_EQUAL( m_via->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.2 ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( ViaKeepsBoardMaskExpansionWhenNoRuleMatches, MASK_EXPANSION_RULE_FIXTURE )
+{
+    LoadRules( PADS_ONLY_RULE );
+
+    BOOST_CHECK_EQUAL( m_via->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.05 ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( ViaKeepsBoardMaskExpansionWithNoRules, MASK_EXPANSION_RULE_FIXTURE )
+{
+    BOOST_CHECK_EQUAL( m_via->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.05 ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( ViaMaskExpansionCannotInvertTheOpening, MASK_EXPANSION_RULE_FIXTURE )
+{
+    LoadRules( "(version 1)(rule neg (constraint solder_mask_expansion (opt -9mm)))" );
+
+    BOOST_CHECK_EQUAL( m_via->GetSolderMaskExpansion(), -pcbIUScale.mmToIU( 0.6 ) / 2 );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( TrackAndShapeKeepBoardMaskExpansionWhenNoRuleMatches, MASK_EXPANSION_RULE_FIXTURE )
+{
+    LoadRules( PADS_ONLY_RULE );
+
+    BOOST_CHECK_EQUAL( m_track->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.05 ) );
+    BOOST_CHECK_EQUAL( m_shape->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.05 ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( TrackAndShapeKeepBoardMaskExpansionWithNoRules, MASK_EXPANSION_RULE_FIXTURE )
+{
+    BOOST_CHECK_EQUAL( m_track->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.05 ) );
+    BOOST_CHECK_EQUAL( m_shape->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.05 ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( TrackFollowsMatchingMaskExpansionRule, MASK_EXPANSION_RULE_FIXTURE )
+{
+    LoadRules( "(version 1)"
+               "(rule tracks (constraint solder_mask_expansion (opt 0.2mm))"
+               "             (condition \"A.Type == 'Track'\"))" );
+
+    BOOST_CHECK_EQUAL( m_track->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.2 ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( TrackLocalMaskMarginWinsOverBoardSetting, MASK_EXPANSION_RULE_FIXTURE )
+{
+    m_track->SetLocalSolderMaskMargin( pcbIUScale.mmToIU( 0.1 ) );
+
+    BOOST_CHECK_EQUAL( m_track->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.1 ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( BoardlessItemsKeepTheirLocalMaskMargin )
+{
+    PCB_TRACK track( nullptr );
+
+    track.SetLayer( F_Cu );
+    track.SetWidth( pcbIUScale.mmToIU( 0.6 ) );
+    track.SetLocalSolderMaskMargin( pcbIUScale.mmToIU( 0.1 ) );
+
+    BOOST_CHECK_EQUAL( track.GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.1 ) );
+
+    FOOTPRINT  footprint( nullptr );
+    PCB_SHAPE* shape = new PCB_SHAPE( &footprint, SHAPE_T::SEGMENT );
+
+    shape->SetLayer( F_Cu );
+    shape->SetWidth( pcbIUScale.mmToIU( 0.6 ) );
+    shape->SetLocalSolderMaskMargin( pcbIUScale.mmToIU( 0.1 ) );
+    footprint.Add( shape );
+
+    BOOST_REQUIRE( shape->GetBoard() == nullptr );
+    BOOST_CHECK_EQUAL( shape->GetSolderMaskExpansion(), pcbIUScale.mmToIU( 0.1 ) );
+}
+
+
+static int polygonHeight( const BOARD_ITEM& aItem, PCB_LAYER_ID aLayer, int aClearance )
+{
+    SHAPE_POLY_SET poly;
+
+    aItem.TransformShapeToPolygon( poly, aLayer, aClearance, ARC_HIGH_DEF, ERROR_OUTSIDE );
+
+    return poly.BBox().GetHeight();
+}
+
+
+BOOST_FIXTURE_TEST_CASE( MaskPolygonAddsNoExpansionOfItsOwn, MASK_EXPANSION_RULE_FIXTURE )
+{
+    m_track->SetStart( VECTOR2I( 0, 0 ) );
+    m_track->SetEnd( VECTOR2I( pcbIUScale.mmToIU( 5 ), 0 ) );
+
+    BOOST_CHECK_EQUAL( polygonHeight( *m_track, F_Mask, 0 ), polygonHeight( *m_track, F_Cu, 0 ) );
+    BOOST_CHECK_EQUAL( polygonHeight( *m_via, F_Mask, 0 ), polygonHeight( *m_via, F_Cu, 0 ) );
+
+    PCB_ARC arc( m_board.get() );
+
+    arc.SetLayer( F_Cu );
+    arc.SetWidth( pcbIUScale.mmToIU( 0.6 ) );
+    arc.SetStart( VECTOR2I( 0, 0 ) );
+    arc.SetMid( VECTOR2I( pcbIUScale.mmToIU( 2.5 ), pcbIUScale.mmToIU( 1 ) ) );
+    arc.SetEnd( VECTOR2I( pcbIUScale.mmToIU( 5 ), 0 ) );
+    arc.SetHasSolderMask( true );
+
+    BOOST_CHECK_EQUAL( polygonHeight( arc, F_Mask, 0 ), polygonHeight( arc, F_Cu, 0 ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( MaskPolygonGrowsByTheCallersClearance, MASK_EXPANSION_RULE_FIXTURE )
+{
+    m_track->SetStart( VECTOR2I( 0, 0 ) );
+    m_track->SetEnd( VECTOR2I( pcbIUScale.mmToIU( 5 ), 0 ) );
+
+    const int expansion = m_track->GetSolderMaskExpansion();
+
+    BOOST_REQUIRE_EQUAL( expansion, pcbIUScale.mmToIU( 0.05 ) );
+
+    BOOST_CHECK_EQUAL( polygonHeight( *m_track, F_Mask, expansion ),
+                       polygonHeight( *m_track, F_Cu, 0 ) + 2 * expansion );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( ViaMaskExpansionResolvesThroughATrackPointer, MASK_EXPANSION_RULE_FIXTURE )
+{
+    LoadRules( "(version 1)(rule neg (constraint solder_mask_expansion (opt -0.25mm)))" );
+
+    const PCB_TRACK* asTrack = m_via;
+
+    BOOST_CHECK_EQUAL( asTrack->GetSolderMaskExpansion(), m_via->GetSolderMaskExpansion() );
 }

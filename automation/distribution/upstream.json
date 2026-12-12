@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "repository": "https://gitlab.com/kicad/code/kicad.git",
+  "tag": "10.0.9",
+  "commit": "dbb37d93a26b6d60541c95be4c5ef2bf992c1ab3",
+  "channel": "stable-candidate",
+  "kaicadRevision": 1,
+  "featureCommit": "bb759b483b47f3ed41e3d22b391f6a14f73a7272"
+}
